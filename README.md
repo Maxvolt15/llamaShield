@@ -268,6 +268,7 @@ uint32_t h_high = (hash >> 32) & 0xFFFFFFFF; // Bits 32-63: Fingerprint
 ## Performance Benchmarks
 
 *Target benchmarks on AMD EPYC 7763 (Zen 3), 256GB RAM, Ubuntu 22.04*
+*Theoretical targets based on filter research papers*
 
 | Metric | Value |
 |--------|-------|
