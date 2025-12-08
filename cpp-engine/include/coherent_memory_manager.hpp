@@ -1,3 +1,4 @@
+
 #pragma once
 
 #include <iostream>
@@ -5,7 +6,6 @@
 #include <cstring>
 #include <memory>
 
-// Windows NUMA support
 #ifdef _WIN32
 #include <windows.h>
 #include <winnt.h>
@@ -13,10 +13,15 @@
 
 class CoherentMemoryManager {
 public:
-    // Initialize NUMA system - call this first
+    template <typename T>
+    struct Deleter {
+        void operator()(T* ptr) {
+            CoherentMemoryManager::free_numa_local(ptr, sizeof(T));
+        }
+    };
+
     static bool initialize() {
 #ifdef _WIN32
-        // Check if NUMA is available on Windows
         DWORD highestNodeNumber;
         if (!GetNumaHighestNodeNumber(&highestNodeNumber)) {
             std::cout << "[NUMA] Running in single-node mode on Windows" << std::endl;
@@ -30,7 +35,6 @@ public:
 #endif
     }
 
-    // Get number of NUMA nodes
     static int get_num_numa_nodes() {
 #ifdef _WIN32
         DWORD highestNodeNumber;
@@ -38,40 +42,46 @@ public:
             return highestNodeNumber + 1;
         }
 #endif
-        return 1; // Single node fallback
+        return 1;
     }
 
-    // Pin thread to specific CPU cores of a NUMA node (Windows version)
     static bool pin_thread_to_numa(int numa_node) {
 #ifdef _WIN32
-        DWORD_PTR processAffinity, systemAffinity;
-        if (!GetProcessAffinityMask(GetCurrentProcess(), &processAffinity, &systemAffinity)) {
-            return false;
-        }
-        
-        // Set thread affinity to first CPU in the node (simplified)
-        DWORD_PTR affinityMask = 1ULL << numa_node;
-        return SetThreadAffinityMask(GetCurrentThread(), affinityMask) != 0;
+        GROUP_AFFINITY groupAffinity = {};
+        GetThreadGroupAffinity(GetCurrentThread(), &groupAffinity);
+        groupAffinity.Mask = 1ULL << numa_node;
+        return SetThreadGroupAffinity(GetCurrentThread(), &groupAffinity, NULL);
 #else
         (void)numa_node;
         return false;
 #endif
     }
 
-    // Allocate memory - simplified for Windows
     static void* allocate_numa_local(size_t size, int numa_node) {
-        (void)numa_node; // NUMA allocation not implemented for Windows yet
+#ifdef _WIN32
+        return VirtualAllocExNuma(GetCurrentProcess(), NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, numa_node);
+#else
+        (void)numa_node;
         return malloc(size);
+#endif
     }
 
-    // Free memory
     static void free_numa_local(void* ptr, size_t size) {
+#ifdef _WIN32
+        (void)size;
+        VirtualFree(ptr, 0, MEM_RELEASE);
+#else
         (void)size;
         free(ptr);
+#endif
     }
 
-    // Get current NUMA node
     static int get_current_numa_node() {
-        return 0; // Simplified
+#ifdef _WIN32
+        PROCESSOR_NUMBER procNumber;
+        GetCurrentProcessorNumberEx(&procNumber);
+        return procNumber.Group;
+#endif
+        return 0;
     }
 };

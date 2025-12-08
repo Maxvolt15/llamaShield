@@ -30,24 +30,19 @@ bool NUMAOptimizedFilter::initialize(size_t total_capacity) {
     std::cout << "[NUMAFilter] Initializing with " << num_numa_nodes_ 
               << " NUMA nodes, " << per_node_capacity << " capacity each" << std::endl;
     
-    // FIX: Use array instead of vector for atomics
     processed_counts_size_ = num_numa_nodes_;
     processed_counts_ = std::make_unique<std::atomic<uint64_t>[]>(num_numa_nodes_);
     
-    // Initialize all atomics to 0
     for (int i = 0; i < num_numa_nodes_; ++i) {
         processed_counts_[i].store(0, std::memory_order_relaxed);
         
-        // Create filter for this node using unique_ptr
-        auto filter = std::make_unique<PerformanceOptimizedFilter>();
-        filter->initialize(per_node_capacity);
+        auto filter = std::make_unique<MultiLayerFilter>();
+        filter->initialize(per_node_capacity / 10, 0.01, per_node_capacity / 20, 0.001, {}, i);
         per_node_filters_.push_back(std::move(filter));
         
-        // Create queue for this node
         per_node_queues_.emplace_back();
     }
     
-    // Start worker threads
     for (int i = 0; i < num_numa_nodes_; ++i) {
         worker_threads_.emplace_back(&NUMAOptimizedFilter::worker_loop, this, i);
     }
@@ -62,11 +57,24 @@ size_t NUMAOptimizedFilter::route_to_numa(const std::string& url) const {
     return hasher(url) % num_numa_nodes_;
 }
 
-bool NUMAOptimizedFilter::contains(const std::string& url) {
+bool NUMAOptimizedFilter::contains(const std::string& url) const {
     if (per_node_filters_.empty()) return false;
     
     size_t numa_node = route_to_numa(url);
     return per_node_filters_[numa_node]->contains(url);
+}
+
+std::string NUMAOptimizedFilter::check_url(const std::string& url) const {
+    if (per_node_filters_.empty()) {
+        return "ALLOWED";
+    }
+
+    size_t numa_node = route_to_numa(url);
+    if (numa_node >= per_node_filters_.size()) {
+        return "ALLOWED";
+    }
+
+    return per_node_filters_[numa_node]->check_url(url);
 }
 
 void NUMAOptimizedFilter::insert(const std::string& url) {
@@ -76,10 +84,7 @@ void NUMAOptimizedFilter::insert(const std::string& url) {
     per_node_queues_[numa_node].enqueue(url);
 }
 
-void NUMAOptimizedFilter::check_url(const std::string& url) {
-    // For now, just insert to demonstrate the flow
-    insert(url);
-}
+
 
 void NUMAOptimizedFilter::insert_batch(const std::vector<std::string>& urls) {
     if (per_node_queues_.empty()) return;
@@ -121,15 +126,12 @@ void NUMAOptimizedFilter::worker_loop(int numa_node) {
     while (running_) {
         std::string url;
         
-        // Try to dequeue a URL
         if (queue.try_dequeue(url)) {
-            // Process the URL
-            filter->insert(url);
+            filter->add_threat(url);
             processed_counts_[numa_node].fetch_add(1, std::memory_order_relaxed);
             
             std::cout << "[Worker " << numa_node << "] Processed: " << url << std::endl;
         } else {
-            // Brief sleep to avoid busy-waiting when queue is empty
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
     }

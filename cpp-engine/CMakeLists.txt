@@ -65,8 +65,9 @@ target_include_directories(xxhash_lib PUBLIC ${VENDOR_DIR}/xxhash)
 # -------------------------
 set(CORE_SOURCES
     ${SRC_DIR}/BinaryFuseWrapper.cpp
-    ${SRC_DIR}/MortonFilterWrapper.cpp
+    ${SRC_DIR}/CuckooFilterWrapper.cpp   
     ${SRC_DIR}/numa_optimized_filter.cpp
+    ${SRC_DIR}/MultiLayerFilter.cpp
     # Add other core sources here (do NOT add main.cpp or python bindings here)
 )
 
@@ -107,6 +108,19 @@ target_link_libraries(llamaShield_engine PRIVATE llamaShield_core)
 
 # Propagate include directories (optional, already available via library)
 target_include_directories(llamaShield_engine PRIVATE ${INCLUDE_DIR})
+
+
+# -------------------------
+# Blocked Bloom Filter Test Executable
+# -------------------------
+add_executable(test_blocked_bloom tests/test_blocked_bloom.cpp)
+
+target_link_libraries(test_blocked_bloom PRIVATE llamaShield_core)
+
+target_include_directories(test_blocked_bloom PRIVATE
+    ${INCLUDE_DIR}
+    ${VENDOR_DIR}/xxhash
+)
 
 # -------------------------
 # Python extension (pybind11) - FIXED VERSION
