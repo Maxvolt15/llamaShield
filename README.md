@@ -1,6 +1,6 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Status-In%20Development-yellow" alt="Status">
-  <img src="https://img.shields.io/badge/License-MIT-blue" alt="License">
+  <img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="License">
   <img src="https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus" alt="C++17">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python">
 </p>
@@ -9,26 +9,26 @@
 
 **AI-Powered High-Performance URL Filtering Engine**
 
-> 🏆 *FutureStack 2025 Hackathon Project*
+*FutureStack 2025 Hackathon Project*
 
 A blazingly fast, multi-layered URL classification system combining state-of-the-art probabilistic filters with AI-powered analysis. Designed for **5ns L1 latency** and **200M+ URLs/second** throughput.
 
 ---
 
-## 🎯 Key Features
+## Key Features
 
 | Feature | Description |
 |---------|-------------|
-| ⚡ **Sub-10ns Lookups** | L1 cache delivers 5ns blocking decisions |
-| 🧠 **AI Integration** | Cerebras/LLM-powered classification for unknown URLs |
-| 🔄 **Backward Learning** | L4 AI automatically updates L1/L2 filters |
-| 🗑️ **True Delete** | Real-time URL removal without tombstones |
-| 🖥️ **NUMA Optimized** | Scale across CPU nodes with zero contention |
-| 📊 **25M+ URL Capacity** | Handle enterprise-scale blocklists |
+| **Sub-10ns Lookups** | L1 cache delivers 5ns blocking decisions |
+| **AI Integration** | Cerebras/LLM-powered classification for unknown URLs |
+| **Backward Learning** | L4 AI automatically updates L1/L2 filters |
+| **True Delete** | Real-time URL removal without tombstones |
+| **NUMA Optimized** | Scale across CPU nodes with zero contention |
+| **25M+ URL Capacity** | Handle enterprise-scale blocklists |
 
 ---
 
-## 🏗️ Architecture Overview
+## Architecture Overview
 
 LlamaShield uses a **5-layer filter cascade** (L0-L4) optimized for the Pareto curve of speed vs. capacity:
 
@@ -79,7 +79,7 @@ LlamaShield uses a **5-layer filter cascade** (L0-L4) optimized for the Pareto c
 
 ---
 
-## 🔬 Architecture Variants
+## Architecture Variants
 
 We provide **three architecture variants** to match different deployment needs:
 
@@ -113,11 +113,9 @@ Aleph Filter → L4
 - **L1 Latency**: 5ns (constant at any scale!)
 - **Trade-off**: Requires AVX-512, not production-ready yet
 
-📄 **Full details**: [docs/FINAL_ARCHITECTURE_VARIANTS.md](docs/FINAL_ARCHITECTURE_VARIANTS.md)
-
 ---
 
-## 📊 Architecture Diagram
+## Architecture Diagram
 
 ```mermaid
 flowchart TD
@@ -167,7 +165,7 @@ flowchart TD
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 ### Prerequisites
 
@@ -215,7 +213,7 @@ python web_service.py
 
 ---
 
-## 📁 Project Structure
+## Project Structure
 
 ```
 llamaShield/
@@ -230,23 +228,16 @@ llamaShield/
 │   ├── bindings/         # Python bindings (pybind11)
 │   ├── tests/            # Unit tests
 │   └── vendor/           # Third-party libraries
-│       ├── xxhash/       # xxHash library
-│       ├── fastfilter_cpp/  # Binary Fuse implementation
-│       └── pybind11/     # Python binding library
 ├── python/               # Python API & AI orchestration
 │   ├── web_service.py    # REST API server
 │   ├── llm_orchestrator.py  # AI classification layer
 │   └── test_*.py         # Test suites
-└── docs/                 # Architecture documentation
-    ├── FINAL_ARCHITECTURE_VARIANTS.md
-    ├── ARCHITECTURE_QUICK_REFERENCE.md
-    ├── mermaid.md        # Mermaid diagrams
-    └── research papers/  # Academic references
+└── docs/                 # Internal documentation
 ```
 
 ---
 
-## 🔧 Configuration
+## Configuration
 
 ### Filter Sizing
 
@@ -274,24 +265,31 @@ uint32_t h_high = (hash >> 32) & 0xFFFFFFFF; // Bits 32-63: Fingerprint
 
 ---
 
-## 📈 Performance Benchmarks
+## Performance Benchmarks
 
 *Target benchmarks on AMD EPYC 7763 (Zen 3), 256GB RAM, Ubuntu 22.04*
 
 | Metric | Value |
 |--------|-------|
-| L1 Lookup Latency | 4.8ns |
-| L2 Lookup Latency | 23ns |
-| L3 Lookup Latency | 78ns |
-| Throughput (single thread) | 208M lookups/sec |
-| Throughput (32 threads) | 6.2B lookups/sec |
+| L0 Lookup Latency | 3ns |
+| L1 Lookup Latency | 5ns |
+| L2 Lookup Latency | 25ns |
+| L3 Lookup Latency | 80ns |
+| Throughput (single thread) | 200M+ lookups/sec |
+| Throughput (32 threads) | 6B+ lookups/sec |
 | Memory (25M URLs) | ~29MB |
 
 ---
 
-## 🧠 AI Integration
+## AI Integration
 
-LlamaShield integrates with **Cerebras** and other LLM providers for intelligent URL classification:
+The L4 layer uses Cerebras LLM for intelligent classification of unknown URLs.
+
+**Pipeline:**
+1. **Firecrawl** - Sandboxed URL fetching (safe web scraping)
+2. **Feature Extraction** - Extract content, links, patterns
+3. **Cerebras LLM** - Threat classification with confidence scores
+4. **Backward Learning** - Promote detected threats to L1/L2
 
 ```python
 from llm_orchestrator import URLClassifier
@@ -299,11 +297,11 @@ from llm_orchestrator import URLClassifier
 classifier = URLClassifier(
     provider="cerebras",
     model="llama-3.3-70b",
-    confidence_threshold=0.85
+    firecrawl_key="your_key"
 )
 
-result = classifier.analyze("suspicious-domain.com/malware.exe")
-# Returns: {"blocked": True, "confidence": 0.97, "category": "malware"}
+result = await classifier.analyze("suspicious-domain.com/path")
+# Returns: {"blocked": True, "confidence": 0.97, "threat_type": "phishing"}
 ```
 
 ### Backward Learning
@@ -317,7 +315,7 @@ When L4 identifies a new threat:
 
 ---
 
-## 🛣️ Roadmap
+## Roadmap
 
 - [x] Multi-layer filter cascade (L0-L3)
 - [x] Python bindings via pybind11
@@ -330,21 +328,19 @@ When L4 identifies a new threat:
 
 ---
 
-## 📚 Research References
+## Research References
 
-This project builds upon cutting-edge research in probabilistic data structures:
+This project builds upon research in probabilistic data structures:
 
-- **Binary Fuse Filters** - Graf & Lemire, 2022
-- **Vector Quotient Filters** - Pandey et al., 2021
-- **Cuckoo Filters** - Fan et al., 2014
-- **Ribbon Filters** - Dillinger & Walzer, 2021
-- **Aleph Filters** - 2024 (Future integration planned)
-
-📂 See [docs/research papers/](docs/research%20papers/) for full papers.
+- Binary Fuse Filters - Graf & Lemire, 2022
+- Vector Quotient Filters - Pandey et al., 2021
+- Cuckoo Filters - Fan et al., 2014
+- Ribbon Filters - Dillinger & Walzer, 2021
+- Aleph Filters - 2024
 
 ---
 
-## 🤝 Contributing
+## Contributing
 
 We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details.
 
@@ -356,21 +352,20 @@ We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) f
 
 ---
 
-## 📄 License
+## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Apache License 2.0 - See [LICENSE](LICENSE) for details.
 
 ---
 
-## 🙏 Acknowledgments
+## Acknowledgments
 
-- [xxHash](https://github.com/Cyan4973/xxHash) - Extremely fast hash algorithm
+- [xxHash](https://github.com/Cyan4973/xxHash) - Fast hash algorithm
 - [fastfilter_cpp](https://github.com/FastFilter/fastfilter_cpp) - Binary Fuse implementation
 - [pybind11](https://github.com/pybind/pybind11) - C++/Python bindings
-- **FutureStack 2025 Hackathon** - Where this project began!
+- [Firecrawl](https://firecrawl.dev) - Safe URL fetching
+- [Cerebras](https://cerebras.ai) - LLM inference
 
 ---
 
-<p align="center">
-  <b>Built with 🦙 by the LlamaShield Team</b>
-</p>
+**FutureStack 2025 Hackathon Project**
