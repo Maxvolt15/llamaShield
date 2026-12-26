@@ -15,15 +15,16 @@
 #include "URLNormalizer.hpp"
 
 // ---------------------------------------------------------------------------
-// MultiLayerFilter (Variant A: L0 Allowlist -> L1 Hot -> L2 Warm -> L3 Cold)
+// MultiLayerFilter (L0 Allowlist -> L1 Hot -> L2 Warm -> L3 Cold)
 // ---------------------------------------------------------------------------
 // - Computes a single XXH3_128bits hash per normalized URL/host.
-// - L0: Register-split AVX2 Blocked Bloom allowlist + exact revoke set.
+// - L0: Configurable allowlist supporting BOTH:
+//       (a) PROBABILISTIC_BLOOM: 256-bit AVX2 Blocked Bloom + exact revoke set
+//       (b) EXACT_HASH: contiguous open-addressed 64-bit hash table (zero false-allows)
 // - L1: Register-split AVX2 Blocked Bloom hot blocklist + revoke set.
-// - L2: Lock-free-read 16-bit SWAR Cuckoo filter with true delete & stash.
+// - L2: Lock-free-read 16-bit SWAR Cuckoo filter with seqlock consistency & true delete.
 // - L3: Static Binary Fuse 8-bit filter (RAM or zero-copy mmapped).
-// - Adaptive backward promotion: compact lock-free Count-Min Sketch promotes
-//   repeatedly hit L2/L3 threats into L1 automatically.
+// - Adaptive promotion: lock-free CAS-based saturating Count-Min Sketch (8 KB).
 // ---------------------------------------------------------------------------
 
 class MultiLayerFilter {
@@ -34,6 +35,11 @@ public:
         L1_BLOOM = 2,
         L2_CUCKOO = 3,
         L3_BINARY_FUSE = 4
+    };
+
+    enum class AllowlistMode : uint8_t {
+        PROBABILISTIC_BLOOM = 0, // Compact L1D Bloom + exact revoke set
+        EXACT_HASH = 1           // Flat open-addressed 64-bit hash table (zero false-allows)
     };
 
     struct FilterStats {
@@ -60,13 +66,15 @@ public:
     bool initialize(size_t l1_capacity = 20000, double l1_error_rate = 0.01,
                     size_t l2_capacity = 350000, double l2_error_rate = 0.001,
                     const std::vector<uint64_t>& l3_keys = {}, int numa_node = -1,
-                    size_t l0_capacity = 4096, double l0_error_rate = 0.001);
+                    size_t l0_capacity = 4096, double l0_error_rate = 0.0001);
 
-    // Load L3 cold filter from a prebuilt zero-copy mmapped file
+    // Load / save L3 cold filter (zero-copy mmap via mio)
     bool load_l3_from_file(const std::string& path, int numa_node = -1);
     bool save_l3_to_file(const std::string& path) const;
 
     // L0 Allowlist management
+    void set_allowlist_mode(AllowlistMode mode) noexcept { allowlist_mode_ = mode; }
+    AllowlistMode get_allowlist_mode() const noexcept { return allowlist_mode_; }
     void build_allowlist(const std::vector<std::string>& safe_domains);
     void add_allowlist_domain(std::string_view domain);
     void revoke_allowlist_domain(std::string_view domain);
@@ -75,24 +83,25 @@ public:
     bool add_threat(std::string_view url, bool promote_to_l1 = true);
     bool add_threats_batch(const std::vector<std::string>& urls, bool promote_to_l1 = true);
     bool remove_threat(std::string_view url);
-
-    // Rebuild/clear L1 hot cache (reclaims L1 revocations)
     void clear_l1_hot_cache();
 
     // Hot-path queries
-    // 1. Pre-hashed lock-free lookup (zero normalization, zero stats contention)
     DecisionLayer query_hash_fast(const llamashield::URLHash& h) const noexcept;
     bool contains_hash_fast(const llamashield::URLHash& h) const noexcept;
-
-    // 2. Full normalized URL lookup (checks canonical URL + host, optional stats & promotion)
     DecisionLayer check_url_layer(std::string_view url) const;
     bool contains(std::string_view url) const;
     std::string check_url(std::string_view url) const;
 
-    // Configuration knobs
+    // Configuration & ablation toggles
     void set_stats_enabled(bool enabled) noexcept { stats_enabled_ = enabled; }
     void set_promotion_enabled(bool enabled) noexcept { promotion_enabled_ = enabled; }
     void set_promotion_threshold(uint8_t threshold) noexcept { promotion_threshold_ = threshold; }
+    void set_layers_enabled(bool l0, bool l1, bool l2, bool l3) noexcept {
+        l0_enabled_ = l0;
+        l1_enabled_ = l1;
+        l2_enabled_ = l2;
+        l3_enabled_ = l3;
+    }
 
     FilterStats get_stats() const;
     void reset_stats();
@@ -104,17 +113,57 @@ private:
     static constexpr size_t CMS_WIDTH = 4096;
     static constexpr size_t CMS_MASK = CMS_WIDTH - 1;
 
+    static inline size_t next_power_of_two(size_t v) noexcept {
+        if (v <= 8) return 8;
+        --v;
+        v |= v >> 1;
+        v |= v >> 2;
+        v |= v >> 4;
+        v |= v >> 8;
+        v |= v >> 16;
+        v |= v >> 32;
+        return v + 1;
+    }
+
+    // Lock-free saturating atomic byte increment using compare_exchange_weak
+    static inline uint8_t saturating_inc(std::atomic<uint8_t>& cell) noexcept {
+        uint8_t cur = cell.load(std::memory_order_relaxed);
+        while (cur < 255) {
+            if (cell.compare_exchange_weak(
+                    cur, static_cast<uint8_t>(cur + 1),
+                    std::memory_order_relaxed, std::memory_order_relaxed)) {
+                return static_cast<uint8_t>(cur + 1);
+            }
+        }
+        return 255;
+    }
+
     void initialize_l3_with_test_data(int numa_node);
+    bool l0_contains_hash(const llamashield::URLHash& h) const noexcept;
+    void l0_exact_insert(uint64_t key);
+    bool l0_exact_contains(uint64_t key) const noexcept;
     bool is_l0_revoked(uint64_t h1) const noexcept;
     bool is_l1_revoked(uint64_t h1) const noexcept;
     uint8_t record_hot_hit(const llamashield::URLHash& h) const noexcept;
 
     std::unique_ptr<BlockedBloomFilter> l0_allowlist_;
+    // Flat open-addressed 64-bit hash table for zero-false-allow L0 mode (0 = empty slot)
+    std::vector<uint64_t> l0_exact_table_;
+    uint64_t l0_exact_mask_ = 0;
+    size_t l0_exact_count_ = 0;
+    AllowlistMode allowlist_mode_ = AllowlistMode::PROBABILISTIC_BLOOM;
+
     std::unique_ptr<BlockedBloomFilter> l1_bloom_;
     std::unique_ptr<CuckooFilterWrapper> l2_cuckoo_;
     std::unique_ptr<BinaryFuseWrapper> l3_binary_fuse_;
 
+    size_t l1_capacity_ = 0;
+    mutable std::atomic<size_t> l1_count_{0};
     std::atomic<bool> l0_populated_{false};
+    bool l0_enabled_ = true;
+    bool l1_enabled_ = true;
+    bool l2_enabled_ = true;
+    bool l3_enabled_ = true;
     bool stats_enabled_ = true;
     bool promotion_enabled_ = true;
     uint8_t promotion_threshold_ = 3;
@@ -128,7 +177,7 @@ private:
     std::unordered_set<uint64_t> l1_revoked_;
     std::atomic<size_t> l1_revoke_count_{0};
 
-    // Compact 2-row Count-Min Sketch (8 KB) for lock-free L2 -> L1 hit tracking
+    // Compact 2-row Count-Min Sketch (8 KB) with lock-free CAS saturating counters
     mutable std::array<std::atomic<uint8_t>, CMS_WIDTH> cms_row0_{};
     mutable std::array<std::atomic<uint8_t>, CMS_WIDTH> cms_row1_{};
 

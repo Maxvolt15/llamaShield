@@ -155,7 +155,7 @@ public:
     }
 
     inline bool contains_hash(const llamashield::URLHash& h) const noexcept {
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(__SANITIZE_THREAD__)
         return contains_simd_hash(h);
 #else
         return contains_scalar_hash(h);

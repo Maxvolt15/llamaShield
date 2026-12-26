@@ -3,6 +3,25 @@
 #include <fstream>
 #include <iostream>
 
+namespace {
+
+// RAII seqlock guard: ensures EVERY mutation (fast insert, eviction kick,
+// delete, stash update, clear, load) brackets writes with an odd->even version
+// transition so lock-free readers always observe a linearizable snapshot.
+struct SeqlockWriteGuard {
+    std::atomic<uint64_t>& version;
+    explicit SeqlockWriteGuard(std::atomic<uint64_t>& v) noexcept : version(v) {
+        version.fetch_add(1, std::memory_order_acq_rel); // odd: write active
+    }
+    ~SeqlockWriteGuard() noexcept {
+        version.fetch_add(1, std::memory_order_release); // even: snapshot consistent
+    }
+    SeqlockWriteGuard(const SeqlockWriteGuard&) = delete;
+    SeqlockWriteGuard& operator=(const SeqlockWriteGuard&) = delete;
+};
+
+} // namespace
+
 CuckooFilterWrapper::CuckooFilterWrapper()
     : rng_(0x9e3779b97f4a7c15ULL) {}
 
@@ -23,12 +42,12 @@ bool CuckooFilterWrapper::initialize(size_t capacity, double false_positive_rate
         return false;
     }
     std::memset(mem, 0, num_buckets_ * sizeof(Bucket));
-    buckets_.reset(static_cast<Bucket*>(mem));
 
+    SeqlockWriteGuard seq(version_);
+    buckets_.reset(static_cast<Bucket*>(mem));
     stash_count_.store(0, std::memory_order_relaxed);
     items_count_.store(0, std::memory_order_relaxed);
     kick_count_.store(0, std::memory_order_relaxed);
-    version_.store(0, std::memory_order_release);
     initialized_ = true;
     return true;
 }
@@ -36,20 +55,21 @@ bool CuckooFilterWrapper::initialize(size_t capacity, double false_positive_rate
 void CuckooFilterWrapper::clear() {
     std::lock_guard<std::mutex> lock(write_mutex_);
     if (!initialized_ || !buckets_) return;
-    version_.fetch_add(1, std::memory_order_acq_rel);
+    SeqlockWriteGuard seq(version_);
     std::memset(buckets_.get(), 0, num_buckets_ * sizeof(Bucket));
     stash_count_.store(0, std::memory_order_relaxed);
     items_count_.store(0, std::memory_order_relaxed);
     kick_count_.store(0, std::memory_order_relaxed);
-    version_.fetch_add(1, std::memory_order_release);
 }
 
 bool CuckooFilterWrapper::insert_unlocked(uint16_t fp, size_t index) {
+    SeqlockWriteGuard seq(version_);
+
     // Fast path 1: try primary bucket
     uint64_t b1 = buckets_.get()[index].packed.load(std::memory_order_relaxed);
     for (size_t slot = 0; slot < SLOTS_PER_BUCKET; ++slot) {
         if (get_slot(b1, slot) == 0) {
-            buckets_.get()[index].packed.store(set_slot(b1, slot, fp), std::memory_order_release);
+            buckets_.get()[index].packed.store(set_slot(b1, slot, fp), std::memory_order_relaxed);
             return true;
         }
     }
@@ -59,15 +79,12 @@ bool CuckooFilterWrapper::insert_unlocked(uint16_t fp, size_t index) {
     uint64_t b2 = buckets_.get()[alt_index].packed.load(std::memory_order_relaxed);
     for (size_t slot = 0; slot < SLOTS_PER_BUCKET; ++slot) {
         if (get_slot(b2, slot) == 0) {
-            buckets_.get()[alt_index].packed.store(set_slot(b2, slot, fp), std::memory_order_release);
+            buckets_.get()[alt_index].packed.store(set_slot(b2, slot, fp), std::memory_order_relaxed);
             return true;
         }
     }
 
-    // Slow path: Cuckoo eviction chain protected by seqlock so concurrent readers
-    // never observe a kicked entry missing while in transit.
-    version_.fetch_add(1, std::memory_order_acq_rel); // odd = write in progress
-
+    // Slow path: Cuckoo eviction chain under the active seqlock write bracket.
     size_t cur_index = (rng_() & 1ULL) ? index : alt_index;
     uint16_t cur_fp = fp;
     bool placed = false;
@@ -80,6 +97,12 @@ bool CuckooFilterWrapper::insert_unlocked(uint16_t fp, size_t index) {
         const uint16_t victim_fp = get_slot(cur_bucket, victim_slot);
         buckets_.get()[cur_index].packed.store(
             set_slot(cur_bucket, victim_slot, cur_fp), std::memory_order_relaxed);
+
+        // Defensive guard: never kick an empty slot (0) into an alternate bucket.
+        if (victim_fp == 0) {
+            placed = true;
+            break;
+        }
 
         cur_index = get_alt_index(cur_index, victim_fp);
         cur_fp = victim_fp;
@@ -101,22 +124,25 @@ bool CuckooFilterWrapper::insert_unlocked(uint16_t fp, size_t index) {
         const size_t sc = stash_count_.load(std::memory_order_relaxed);
         if (sc < MAX_STASH_SIZE) {
             const size_t other_idx = get_alt_index(cur_index, cur_fp);
-            stash_[sc] = StashEntry{cur_index, other_idx, cur_fp};
-            stash_count_.store(sc + 1, std::memory_order_release);
+            stash_[sc].index1.store(cur_index, std::memory_order_relaxed);
+            stash_[sc].index2.store(other_idx, std::memory_order_relaxed);
+            stash_[sc].fp.store(cur_fp, std::memory_order_relaxed);
+            stash_count_.store(sc + 1, std::memory_order_relaxed);
             placed = true;
         }
     }
 
-    version_.fetch_add(1, std::memory_order_release); // even = consistent state
     return placed;
 }
 
 bool CuckooFilterWrapper::remove_unlocked(uint16_t fp, size_t index) {
+    SeqlockWriteGuard seq(version_);
+
     // Check primary bucket
     uint64_t b1 = buckets_.get()[index].packed.load(std::memory_order_relaxed);
     for (size_t slot = 0; slot < SLOTS_PER_BUCKET; ++slot) {
         if (get_slot(b1, slot) == fp) {
-            buckets_.get()[index].packed.store(set_slot(b1, slot, 0), std::memory_order_release);
+            buckets_.get()[index].packed.store(set_slot(b1, slot, 0), std::memory_order_relaxed);
             return true;
         }
     }
@@ -126,25 +152,24 @@ bool CuckooFilterWrapper::remove_unlocked(uint16_t fp, size_t index) {
     uint64_t b2 = buckets_.get()[alt_index].packed.load(std::memory_order_relaxed);
     for (size_t slot = 0; slot < SLOTS_PER_BUCKET; ++slot) {
         if (get_slot(b2, slot) == fp) {
-            buckets_.get()[alt_index].packed.store(set_slot(b2, slot, 0), std::memory_order_release);
+            buckets_.get()[alt_index].packed.store(set_slot(b2, slot, 0), std::memory_order_relaxed);
             return true;
         }
     }
 
     // Check overflow stash
     const size_t sc = stash_count_.load(std::memory_order_relaxed);
-    if (sc > 0) {
-        version_.fetch_add(1, std::memory_order_acq_rel);
-        for (size_t i = 0; i < sc; ++i) {
-            if (stash_[i].fp == fp &&
-                (stash_[i].index1 == index || stash_[i].index2 == index)) {
-                stash_[i] = stash_[sc - 1];
-                stash_count_.store(sc - 1, std::memory_order_release);
-                version_.fetch_add(1, std::memory_order_release);
-                return true;
-            }
+    for (size_t i = 0; i < sc; ++i) {
+        const uint16_t sfp = stash_[i].fp.load(std::memory_order_relaxed);
+        const size_t s1 = stash_[i].index1.load(std::memory_order_relaxed);
+        const size_t s2 = stash_[i].index2.load(std::memory_order_relaxed);
+        if (sfp == fp && (s1 == index || s2 == index)) {
+            stash_[i].index1.store(stash_[sc - 1].index1.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            stash_[i].index2.store(stash_[sc - 1].index2.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            stash_[i].fp.store(stash_[sc - 1].fp.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            stash_count_.store(sc - 1, std::memory_order_relaxed);
+            return true;
         }
-        version_.fetch_add(1, std::memory_order_release);
     }
 
     return false;
@@ -184,7 +209,7 @@ bool CuckooFilterWrapper::contains_hash(const llamashield::URLHash& h) const noe
     for (;;) {
         const uint64_t v1 = version_.load(std::memory_order_acquire);
         if (v1 & 1ULL) {
-            continue; // Concurrent kick/stash mutation in progress
+            continue; // Concurrent mutation in progress
         }
 
         const uint64_t b1 = buckets_.get()[index].packed.load(std::memory_order_relaxed);
@@ -192,17 +217,20 @@ bool CuckooFilterWrapper::contains_hash(const llamashield::URLHash& h) const noe
         bool found = bucket_has_fp(b1, fp) || bucket_has_fp(b2, fp);
 
         if (!found) {
-            const size_t sc = stash_count_.load(std::memory_order_acquire);
-            for (size_t i = 0; i < sc; ++i) {
-                if (stash_[i].fp == fp &&
-                    (stash_[i].index1 == index || stash_[i].index2 == index)) {
+            const size_t sc = stash_count_.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < sc && i < MAX_STASH_SIZE; ++i) {
+                const uint16_t sfp = stash_[i].fp.load(std::memory_order_relaxed);
+                const size_t s1 = stash_[i].index1.load(std::memory_order_relaxed);
+                const size_t s2 = stash_[i].index2.load(std::memory_order_relaxed);
+                if (sfp == fp && (s1 == index || s2 == index)) {
                     found = true;
                     break;
                 }
             }
         }
 
-        const uint64_t v2 = version_.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t v2 = version_.load(std::memory_order_relaxed);
         if (v1 == v2) {
             return found;
         }
@@ -290,8 +318,13 @@ bool CuckooFilterWrapper::save_to_file(const std::string& path) const {
         const uint64_t val = buckets_.get()[i].packed.load(std::memory_order_relaxed);
         out.write(reinterpret_cast<const char*>(&val), sizeof(val));
     }
-    if (sc > 0) {
-        out.write(reinterpret_cast<const char*>(stash_.data()), sc * sizeof(StashEntry));
+    for (size_t i = 0; i < sc; ++i) {
+        const size_t s1 = stash_[i].index1.load(std::memory_order_relaxed);
+        const size_t s2 = stash_[i].index2.load(std::memory_order_relaxed);
+        const uint16_t sfp = stash_[i].fp.load(std::memory_order_relaxed);
+        out.write(reinterpret_cast<const char*>(&s1), sizeof(s1));
+        out.write(reinterpret_cast<const char*>(&s2), sizeof(s2));
+        out.write(reinterpret_cast<const char*>(&sfp), sizeof(sfp));
     }
     return out.good();
 }
@@ -326,20 +359,26 @@ bool CuckooFilterWrapper::load_from_file(const std::string& path, int numa_node)
         in.read(reinterpret_cast<char*>(&val), sizeof(val));
         new_buckets.get()[i].packed.store(val, std::memory_order_relaxed);
     }
-    if (sc > 0) {
-        in.read(reinterpret_cast<char*>(stash_.data()), sc * sizeof(StashEntry));
+    for (size_t i = 0; i < sc; ++i) {
+        size_t s1 = 0, s2 = 0;
+        uint16_t sfp = 0;
+        in.read(reinterpret_cast<char*>(&s1), sizeof(s1));
+        in.read(reinterpret_cast<char*>(&s2), sizeof(s2));
+        in.read(reinterpret_cast<char*>(&sfp), sizeof(sfp));
+        stash_[i].index1.store(s1, std::memory_order_relaxed);
+        stash_[i].index2.store(s2, std::memory_order_relaxed);
+        stash_[i].fp.store(sfp, std::memory_order_relaxed);
     }
     if (!in.good()) return false;
 
-    version_.fetch_add(1, std::memory_order_acq_rel);
+    SeqlockWriteGuard seq(version_);
     capacity_ = cap;
     false_positive_rate_ = fpr;
     num_buckets_ = nb;
     bucket_mask_ = static_cast<uint64_t>(nb - 1);
     buckets_ = std::move(new_buckets);
     items_count_.store(count, std::memory_order_relaxed);
-    stash_count_.store(sc, std::memory_order_release);
+    stash_count_.store(sc, std::memory_order_relaxed);
     initialized_ = true;
-    version_.fetch_add(1, std::memory_order_release);
     return true;
 }

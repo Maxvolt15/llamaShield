@@ -1,0 +1,11 @@
+﻿=== System & Build Environment ===
+Date (UTC)  : 2026-12-26T16:01:00Z
+CPU         : 12th Gen Intel(R) Core(TM) i5-12500H
+Cores/Thr   : 12 physical cores / 16 logical threads (4 P-cores HT + 8 E-cores)
+Base/Max MHz: 2500 MHz (turbo enabled, default OS power profile)
+Caches      : L2 = 9216 KB, L3 = 18432 KB
+RAM         : 15.69 GB
+OS          : Microsoft Windows 11 Home Single Language (Version 10.0.26300, Build 26300)
+Compiler    : MSVC 19.38.33130 (Visual Studio 2022 Community), C++20, Release (/O2 /Oi /Ot /arch:AVX2)
+CMake       : cmake version 4.1.1
+Python      : Python 3.12.10
