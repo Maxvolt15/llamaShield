@@ -18,32 +18,22 @@ set(VENDOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor)
 # Find base packages
 # -------------------------
 find_package(Threads REQUIRED)
-find_package(Numa) # optional; will not fail if absent
+find_package(Numa)
 
 # -------------------------
-# Python and pybind11 setup - FIXED VERSION
+# Python and pybind11 setup
 # -------------------------
-# First find Python with both Development and Interpreter components
 find_package(Python REQUIRED COMPONENTS Interpreter Development)
 
-# -------------------------
-# Use vendored pybind11 if present, otherwise require it
-# -------------------------
 if(EXISTS "${VENDOR_DIR}/pybind11/CMakeLists.txt")
     message(STATUS "Using vendored pybind11 from ${VENDOR_DIR}/pybind11")
-    
-    # Set Python locations before including pybind11
-    set(Python_EXECUTABLE ${Python_EXECUTABLE})
-    set(Python_INCLUDE_DIRS ${Python_INCLUDE_DIRS})
-    set(Python_LIBRARIES ${Python_LIBRARIES})
-    
     add_subdirectory(${VENDOR_DIR}/pybind11)
 else()
-    find_package(pybind11 REQUIRED) # fallback: requires pybind11 installed
+    find_package(pybind11 REQUIRED)
 endif()
 
 # -------------------------
-# Locate xxHash source file (try a couple of common paths)
+# xxHash static library
 # -------------------------
 set(XXHASH_SRC ${VENDOR_DIR}/xxhash/xxhash.c)
 if(NOT EXISTS "${XXHASH_SRC}")
@@ -51,24 +41,20 @@ if(NOT EXISTS "${XXHASH_SRC}")
 endif()
 
 if(NOT EXISTS "${XXHASH_SRC}")
-    message(FATAL_ERROR "xxHash source not found. Expected at ${VENDOR_DIR}/xxhash/xxhash.c or ${VENDOR_DIR}/xxhash/src/xxhash.c")
+    message(FATAL_ERROR "xxHash source not found at ${VENDOR_DIR}/xxhash")
 endif()
 
-# -------------------------
-# Build xxhash static library
-# -------------------------
 add_library(xxhash_lib STATIC ${XXHASH_SRC})
 target_include_directories(xxhash_lib PUBLIC ${VENDOR_DIR}/xxhash)
 
 # -------------------------
-# Core static library (compile common non-main sources once)
+# Core static library
 # -------------------------
 set(CORE_SOURCES
     ${SRC_DIR}/BinaryFuseWrapper.cpp
-    ${SRC_DIR}/CuckooFilterWrapper.cpp   
+    ${SRC_DIR}/CuckooFilterWrapper.cpp
     ${SRC_DIR}/numa_optimized_filter.cpp
     ${SRC_DIR}/MultiLayerFilter.cpp
-    # Add other core sources here (do NOT add main.cpp or python bindings here)
 )
 
 add_library(llamaShield_core STATIC ${CORE_SOURCES})
@@ -80,85 +66,76 @@ target_include_directories(llamaShield_core PUBLIC
     ${VENDOR_DIR}/binfuse/ext/mio/include
     ${VENDOR_DIR}/fastfilter_cpp/src
     ${VENDOR_DIR}/concurrentqueue
-    ${VENDOR_DIR}/fastfilter_cpp/src/morton
-    ${VENDOR_DIR}/xxhash         # so xxh3.h resolves if it's top-level
+    ${VENDOR_DIR}/xxhash
 )
 
-# Compile options: MSVC / GCC/Clang
+# Enable AVX2 + high optimization across MSVC and GCC/Clang
 if(MSVC)
-    target_compile_options(llamaShield_core PRIVATE /std:c++20 $<$<CONFIG:Release>:/O2>)
+    target_compile_definitions(llamaShield_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(llamaShield_core PUBLIC
+        /std:c++20 /arch:AVX2 $<$<CONFIG:Release>:/O2 /Oi /Ot>
+    )
+    target_compile_options(xxhash_lib PRIVATE
+        /arch:AVX2 $<$<CONFIG:Release>:/O2>
+    )
 else()
-    target_compile_options(llamaShield_core PRIVATE -O3 -march=native -funroll-loops)
+    target_compile_options(llamaShield_core PUBLIC
+        -O3 -march=native -funroll-loops
+    )
+    target_compile_options(xxhash_lib PRIVATE -O3 -march=native)
 endif()
 
-# Link core to xxhash and threads and optionally NUMA
-target_link_libraries(llamaShield_core PRIVATE Threads::Threads xxhash_lib)
+target_link_libraries(llamaShield_core PUBLIC Threads::Threads xxhash_lib)
 if(Numa_FOUND)
-    target_link_libraries(llamaShield_core PRIVATE Numa::Numa)
+    target_link_libraries(llamaShield_core PUBLIC Numa::Numa)
 endif()
-
-# Ensure library build order (explicit)
-add_dependencies(llamaShield_core xxhash_lib)
 
 # -------------------------
-# Executable
+# Standalone Demo Executable
 # -------------------------
 add_executable(llamaShield_engine ${SRC_DIR}/main.cpp)
 target_link_libraries(llamaShield_engine PRIVATE llamaShield_core)
 
-# Propagate include directories (optional, already available via library)
-target_include_directories(llamaShield_engine PRIVATE ${INCLUDE_DIR})
-
-
 # -------------------------
-# Blocked Bloom Filter Test Executable
+# Unit & Correctness Tests
 # -------------------------
+enable_testing()
+
 add_executable(test_blocked_bloom tests/test_blocked_bloom.cpp)
-
 target_link_libraries(test_blocked_bloom PRIVATE llamaShield_core)
+add_test(NAME BlockedBloomSmoke COMMAND test_blocked_bloom)
 
-target_include_directories(test_blocked_bloom PRIVATE
-    ${INCLUDE_DIR}
-    ${VENDOR_DIR}/xxhash
-)
+add_executable(test_llamashield tests/test_llamashield.cpp)
+target_link_libraries(test_llamashield PRIVATE llamaShield_core)
+add_test(NAME LlamaShieldFullSuite COMMAND test_llamashield)
 
 # -------------------------
-# Python extension (pybind11) - FIXED VERSION
+# Native C++ Benchmark Suite (Zero-API Overhead)
 # -------------------------
-# Name it differently than exe to avoid conflicts.
+add_executable(bench_llamashield tests/bench_llamashield.cpp)
+target_link_libraries(bench_llamashield PRIVATE llamaShield_core)
+
+add_executable(bench_real_datasets tests/bench_real_datasets.cpp)
+target_link_libraries(bench_real_datasets PRIVATE llamaShield_core)
+
+# -------------------------
+# Python extension (pybind11)
+# -------------------------
 pybind11_add_module(llamashield_py
     ${CMAKE_CURRENT_SOURCE_DIR}/bindings/python_bindings.cpp
 )
-
-# Link the same core library into the python module (no recompilation of core)
 target_link_libraries(llamashield_py PRIVATE llamaShield_core)
 
-# Ensure core builds first
-add_dependencies(llamashield_py llamaShield_core)
+# Copy freshly built Python extension into llamaShield/python/
+add_custom_command(TARGET llamashield_py POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:llamashield_py>
+        ${CMAKE_CURRENT_SOURCE_DIR}/../python/$<TARGET_FILE_NAME:llamashield_py>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:llamashield_py>
+        ${CMAKE_CURRENT_SOURCE_DIR}/../python/llamashield_py.pyd
+)
 
-# Make sure python module can find includes if needed (optional)
-target_include_directories(llamashield_py PRIVATE ${INCLUDE_DIR} ${VENDOR_DIR}/xxhash)
-
-# Explicitly set Python include directories and libraries for the module
-target_include_directories(llamashield_py PRIVATE ${Python_INCLUDE_DIRS})
-target_link_libraries(llamashield_py PRIVATE ${Python_LIBRARIES})
-
-# -------------------------
-# Install rules (optional)
-# -------------------------
-install(TARGETS llamaShield_engine RUNTIME DESTINATION bin)
-install(TARGETS llamashield_py LIBRARY DESTINATION python)
-
-# -------------------------
-# Helpful status messages
-# -------------------------
 message(STATUS "Project: ${PROJECT_NAME}")
 message(STATUS "C++ standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "Python executable: ${Python_EXECUTABLE}")
-message(STATUS "Python include dirs: ${Python_INCLUDE_DIRS}")
-message(STATUS "Python libraries: ${Python_LIBRARIES}")
-if(Numa_FOUND)
-    message(STATUS "NUMA support: found")
-else()
-    message(STATUS "NUMA support: not found (NUMA features disabled)")
-endif()
