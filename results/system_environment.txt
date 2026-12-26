@@ -1,4 +1,4 @@
-﻿=== System & Build Environment ===
+=== System & Build Environment ===
 Date (UTC)  : 2026-12-26T16:01:00Z
 CPU         : 12th Gen Intel(R) Core(TM) i5-12500H
 Cores/Thr   : 12 physical cores / 16 logical threads (4 P-cores HT + 8 E-cores)
