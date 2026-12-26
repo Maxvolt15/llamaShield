@@ -4,4 +4,4 @@ aiohttp==3.9.1
 pydantic==2.5.0
 python-multipart==0.0.6
 pybind11==2.11.1
-asyncio==3.4.3
+requests>=2.31.0
