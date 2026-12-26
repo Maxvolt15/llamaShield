@@ -1,7 +1,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <pybind11/functional.h>
-#include <Python.h>
 #include "../include/BinaryFuseWrapper.hpp"
 #include "../include/BlockedBloomFilter.hpp"
 #include "../include/CuckooFilterWrapper.hpp"

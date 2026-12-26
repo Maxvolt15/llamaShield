@@ -2,10 +2,11 @@ cmake_minimum_required(VERSION 3.16)
 project(llamaShieldEngine LANGUAGES CXX C)
 
 # -------------------------
-# C++ Standard
+# C++ Standard & PIC (required on Linux when linking static libs into pybind11 .so)
 # -------------------------
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # -------------------------
 # Paths
@@ -23,7 +24,7 @@ find_package(Numa)
 # -------------------------
 # Python and pybind11 setup
 # -------------------------
-find_package(Python REQUIRED COMPONENTS Interpreter Development)
+find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 
 if(EXISTS "${VENDOR_DIR}/pybind11/CMakeLists.txt")
     message(STATUS "Using vendored pybind11 from ${VENDOR_DIR}/pybind11")
@@ -80,9 +81,11 @@ if(MSVC)
     )
 else()
     target_compile_options(llamaShield_core PUBLIC
-        -O3 -march=native -funroll-loops
+        -march=native $<$<CONFIG:Release>:-O3 -funroll-loops>
     )
-    target_compile_options(xxhash_lib PRIVATE -O3 -march=native)
+    target_compile_options(xxhash_lib PRIVATE
+        -march=native $<$<CONFIG:Release>:-O3>
+    )
 endif()
 
 target_link_libraries(llamaShield_core PUBLIC Threads::Threads xxhash_lib)
@@ -130,14 +133,22 @@ pybind11_add_module(llamashield_py
 target_link_libraries(llamashield_py PRIVATE llamaShield_core)
 
 # Copy freshly built Python extension into llamaShield/python/
-add_custom_command(TARGET llamashield_py POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_FILE:llamashield_py>
-        ${CMAKE_CURRENT_SOURCE_DIR}/../python/$<TARGET_FILE_NAME:llamashield_py>
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        $<TARGET_FILE:llamashield_py>
-        ${CMAKE_CURRENT_SOURCE_DIR}/../python/llamashield_py.pyd
-)
+if(WIN32)
+    add_custom_command(TARGET llamashield_py POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:llamashield_py>
+            ${CMAKE_CURRENT_SOURCE_DIR}/../python/$<TARGET_FILE_NAME:llamashield_py>
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:llamashield_py>
+            ${CMAKE_CURRENT_SOURCE_DIR}/../python/llamashield_py.pyd
+    )
+else()
+    add_custom_command(TARGET llamashield_py POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:llamashield_py>
+            ${CMAKE_CURRENT_SOURCE_DIR}/../python/$<TARGET_FILE_NAME:llamashield_py>
+    )
+endif()
 
 message(STATUS "Project: ${PROJECT_NAME}")
 message(STATUS "C++ standard: ${CMAKE_CXX_STANDARD}")

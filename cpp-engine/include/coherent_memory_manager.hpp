@@ -114,8 +114,8 @@ public:
         (void)numa_node;
         constexpr size_t alignment = 64;
         size_t padded = ((size + alignment - 1) / alignment) * alignment;
-        void* ptr = nullptr;
-        if (posix_memalign(&ptr, alignment, padded) != 0) {
+        void* ptr = std::aligned_alloc(alignment, padded);
+        if (!ptr) {
             return nullptr;
         }
         std::memset(ptr, 0, padded);

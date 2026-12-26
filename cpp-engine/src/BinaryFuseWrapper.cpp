@@ -1,6 +1,8 @@
 #include "BinaryFuseWrapper.hpp"
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 BinaryFuseWrapper::BinaryFuseWrapper() = default;
