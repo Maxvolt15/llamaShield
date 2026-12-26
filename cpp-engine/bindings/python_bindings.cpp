@@ -85,6 +85,11 @@ PYBIND11_MODULE(llamashield_py, m) {
         .def_readonly("l3_hit_rate", &MultiLayerFilter::FilterStats::l3_hit_rate)
         .def_readonly("memory_usage", &MultiLayerFilter::FilterStats::memory_usage);
 
+    // AllowlistMode enum binding
+    py::enum_<MultiLayerFilter::AllowlistMode>(m, "AllowlistMode")
+        .value("PROBABILISTIC_BLOOM", MultiLayerFilter::AllowlistMode::PROBABILISTIC_BLOOM)
+        .value("EXACT_HASH", MultiLayerFilter::AllowlistMode::EXACT_HASH);
+
     // MultiLayerFilter binding (L0 -> L1 -> L2 -> L3)
     py::class_<MultiLayerFilter>(m, "MultiLayerFilter")
         .def(py::init<>())
@@ -93,7 +98,10 @@ PYBIND11_MODULE(llamashield_py, m) {
              py::arg("l2_capacity") = 350000, py::arg("l2_error_rate") = 0.001,
              py::arg("l3_keys") = std::vector<uint64_t>{},
              py::arg("numa_node") = -1,
-             py::arg("l0_capacity") = 4096, py::arg("l0_error_rate") = 0.001)
+             py::arg("l0_capacity") = 4096, py::arg("l0_error_rate") = 0.0001)
+        .def("set_allowlist_mode", &MultiLayerFilter::set_allowlist_mode)
+        .def("get_allowlist_mode", &MultiLayerFilter::get_allowlist_mode)
+        .def("set_layers_enabled", &MultiLayerFilter::set_layers_enabled)
         .def("load_l3_from_file", &MultiLayerFilter::load_l3_from_file,
              py::arg("path"), py::arg("numa_node") = -1)
         .def("save_l3_to_file", &MultiLayerFilter::save_l3_to_file)

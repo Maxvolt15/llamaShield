@@ -1,176 +1,123 @@
-# LlamaShield: Methodology, Filter Selection, and Real-World Benchmark Report
+# LlamaShield: Methodology, Threat Model, Ablation Study, and Reproducible Benchmark Report
 
 ## 1. Motivation and Research Story
 
-I built LlamaShield as an introductory project in **Algorithm Engineering and Algorithm Design**. My main goal was simple: take the probabilistic and hash-based data structures I learned in class and put them to work on a concrete, realistic systems problem—fast URL filtering—while measuring how theory behaves on real hardware and real internet data.
+I built LlamaShield as an introductory project in **Algorithm Engineering and Algorithm Design** to apply probabilistic and cache-conscious data structures from coursework to a concrete systems problem: fast, compact URL filtering. It serves as a supporting systems-engineering foundation alongside my broader focus on **computer architecture, memory hierarchies, cache-efficient algorithms, and parallel systems**.
 
-My exploration followed a step-by-step path through the literature:
+My research progression through the literature was straightforward:
 
-1. **Starting from coursework fundamentals:** My professors first introduced **Cuckoo Hashing** and **Bloom Filters**. Both immediately stood out as natural candidates for membership testing over large URL blocklists, where exact hash tables (`std::unordered_set<std::string>`) waste tens of megabytes on string pointers and suffer from poor CPU cache locality.
-2. **Studying modern approximate membership filters:** To find the exact fit for each part of a URL filter rather than forcing one structure to do everything, I surveyed recent algorithm engineering literature, including **Blocked Bloom Filters** (Putze et al.), **Cuckoo Filters** (Fan et al.), **Vector Quotient Filters (VQF)** (Pandey et al.), **Prefix Filters** (Even et al.), and **Binary Fuse Filters** (Graf & Lemire).
-3. **Matching each data structure to a real workload tier:** Web traffic is heavily skewed—a small set of popular safe websites accounts for most queries, a medium set of active threats changes dynamically (requiring insertions and deletions), and a very large archive of older threats is mostly static. That observation led me to design a **four-layer cache-aware cascade (L0 -> L1 -> L2 -> L3)**, backed by an optional asynchronous LLM layer (L4) for unknown misses.
-4. **Building, breaking, and benchmarking honestly:** Implementing the engine in C++20 and testing it against real public URL feeds exposed practical bottlenecks that do not appear in textbook complexity analysis—such as memory allocations during URL parsing, false-allow collisions in probabilistic allowlists, and Python/HTTP overhead completely dwarfing nanosecond filter lookups. This report documents the methodology and measured results of that process.
+1. **Coursework Foundations:** My professors first introduced **Cuckoo Hashing** and **Bloom Filters**. Both offered a compelling alternative to exact string hash sets (`std::unordered_set<std::string>`), which consume tens of megabytes of process RSS in string allocations and suffer from pointer-chasing cache misses.
+2. **Modern Approximate Membership Literature:** Rather than relying on one filter for every operational need, I studied **Blocked Bloom Filters** (Putze et al.), **Cuckoo Filters** (Fan et al.), **Vector Quotient Filters (VQF)** (Pandey et al.), **Prefix Filters** (Even et al.), and **Binary Fuse Filters** (Graf & Lemire) to match each structure to a specific layer.
+3. **Workload-Aware Cache Hierarchy:** Web traffic exhibits strong skew—frequent safe domains exit early, dynamic threats require O(1) insertion and deletion, and large static threat archives prioritize bits-per-key compression. This motivated a four-layer cascade (`L0 -> L1 -> L2 -> L3`) with an optional off-path LLM fallback (`L4`).
+4. **Empirical Auditing:** Building the engine in C++20 and subjecting it to multi-run ablations, shuffled queries, heterogeneous P-core/E-core pinning, and concurrent linearizability stress tests surfaced practical systems issues that asymptotic theory hides—including heap allocations in URL normalization, Bloom saturation under unbounded promotion, probabilistic allowlist bypasses, and HTTP overhead dwarfing nanosecond lookups.
 
 ---
 
-## 2. Methodology
+## 2. Methodology, Threat Model, and Concurrency Guarantees
 
-To keep the evaluation fair, reproducible, and easy to verify, I separated the methodology into four clear stages.
+### 2.1 Filter Selection Across Layers
 
-### 2.1 How Each Filter Was Chosen for Its Layer
-
-Rather than relying on theoretical numbers from papers, I evaluated candidate structures against three practical constraints: **CPU instruction support**, **mutation requirements (insert/delete)**, and **memory vs. false-positive rate (FPR)**.
-
-| Layer | Role in System | Candidate Considered | Final Choice | Why It Fits |
+| Layer | Role | Alternatives Considered | Selected Structure | Design Justification |
 | :--- | :--- | :--- | :--- | :--- |
-| **L0** | Hot domain allowlist (~4K safe sites) | Standard Bloom, Blocked Bloom | **AVX2 Blocked Bloom + small exact revoke set** | Fits in L1 CPU cache; a single 256-bit SIMD load exits safe traffic immediately; exact revoke set allows instant emergency un-allowing. |
-| **L1** | Hot threat cache (~20K active URLs) | Prefix Filter, VQF, Blocked Bloom | **AVX2 Blocked Bloom + small exact revoke set** | Prefix Filters require AVX-512 (absent on my Intel 12th Gen CPU); VQF performs two cache-line reads and had GCC-specific intrinsics. Register-split AVX2 Blocked Bloom uses one 32-byte load and is 3–4x faster than scalar. |
-| **L2** | Warm dynamic blocklist (100K–350K URLs) | VQF, Cuckoo Filter | **16-bit SWAR Cuckoo Filter** | Supports true O(1) deletion and dynamic inserts, uses lock-free 64-bit bucket reads (with seqlock safety during kicks), and achieves ~0.009% FPR—over 40x lower than 8-bit filters. |
-| **L3** | Cold static blocklist (255K–10M+ URLs) | Xor Filter, Ribbon, Binary Fuse | **Binary Fuse 8-bit (`mmap`)** | Best space efficiency (~9.0–9.2 bits/key, >35x smaller than an exact hash table) and loads from disk via zero-copy `mmap` in ~10–17 ms. |
+| **L0** | Domain Allowlist (`4,000` safe sites) | Standard Bloom, Ribbon | **Exact 64-bit Open-Addressed Hash Table (`64 KB`)** or **AVX2 Blocked Bloom (`16 KB`)** + Exact Revoke Set | Exact L0 trades `+48 KB` for **zero false-allow bypasses** (`100.0000%` recall), eliminating the security risk inherent in probabilistic allowlists. |
+| **L1** | Hot Threat Cache (`20,000` URLs) | Prefix Filter, VQF, Blocked Bloom | **AVX2 Register-Split Blocked Bloom (`32 KB`) + Revoke Set + Capacity Cap** | Prefix Filter requires AVX-512 (absent on Alder Lake / Zen 3); VQF reads 2 cache lines and used GCC-only intrinsics. 256-bit AVX2 Blocked Bloom reads 1 aligned 32-byte block (`2.97 ± 0.43 ns`) and is 3–4.7x faster than scalar. |
+| **L2** | Warm Dynamic Blocklist (`100K–350K`) | VQF, Cuckoo Filter | **16-bit SWAR Cuckoo Filter + RAII Seqlock + Atomic Stash** | Dynamic inserts and true O(1) delete; power-of-2 buckets with fixed-seed XOR involution (`alt(alt(i, fp), fp) == i`); `0.0090%` FPR. |
+| **L3** | Cold Static Archive (`255K–10M+`) | Xor, Ribbon, Binary Fuse | **Binary Fuse 8-bit (`mio` zero-copy `mmap`)** | `9.0–9.2` bits/key (`102x` smaller real RSS than `std::unordered_set<std::string>`), loading in `~9–17 ms`. |
 
-### 2.2 Real-World Dataset Construction
+### 2.2 Threat Model and Matching Semantics
 
-Synthetic random strings can hide normalization bugs and unrealistic distributions. I therefore assembled a benchmark directly from six public, real-world datasets (1,368,863 unique entries total):
+* **URL Canonicalization (`URLNormalizer.hpp`):** Trims ASCII whitespace, strips `#fragment`, strips `http://`/`https://` and default ports (`:80`/`:443`), strips trailing FQDN `.` and bare trailing `/`, lowercases host, and preserves path/query case—using a zero-allocation 512-byte stack buffer (heap fallback only above 512 bytes).
+* **Hostname vs. Full-URL Policy:** L0 matches the canonical **host** (with both host-level and URL-level revocation). L1–L3 match the canonical **full URL**, and when a path/query is present, also check the **host** so domain-level blocklist entries block all URLs under that hostname.
+* **Explicit Scope Boundaries:** The hot path does **not** perform DNS wildcard expansion, Punycode/IDN conversion, HTTP redirect following, or body inspection. Tranco popularity is an operational proxy for benign traffic rather than a formal guarantee, and threat-feed entries can become stale. Disjointness between benign and malicious sets is enforced *after* canonical host extraction in `scripts/prepare_datasets.py` (`6,875` overlapping domains and `/etc/hosts` IPv6 boilerplate lines removed).
+* **Optional L4 LLM Fallback:** `python/llm_orchestrator.py` provides an asynchronous, fail-open Cerebras Chat Completions fallback outside the hot path. It is a supporting integration component and is **not** evaluated or claimed as an AI security contribution.
 
-* **Benign Domains (Ground-Truth Safe Traffic):** **Tranco Top 1M** (`top-1m.csv`), a standard academic ranking of popular internet domains.
-  * Any domain also appearing in the threat feeds (`6,875` overlaps) was removed so benign and malicious ground truth are strictly disjoint.
-  * **L0 Allowlist:** Top `4,000` clean Tranco domains.
-  * **Unseen Benign Evaluation Set:** Remaining `989,125` clean Tranco domains (never inserted into any filter; used to measure true empirical FPR).
-* **Malicious / Blocked URLs & Domains (Ground-Truth Threats):** Combined and deduplicated across five public security feeds (`375,738` unique entries after stripping `/etc/hosts` IPv6 localhost boilerplate):
-  * **OpenPhish** (`300` active full phishing URLs with paths)
-  * **URLhaus by abuse.ch** (`21,741` active malware distribution domains)
-  * **Phishing Army Extended** (`147,518` phishing domains)
-  * **StevenBlack Unified Hosts** (`68,328` malware/adware hosts)
-  * **OISD Big** (`137,851` large-scale internet blocklist domains)
-  * Split across tiers to mirror operational freshness: **L1 = 20,000** (OpenPhish + URLhaus), **L2 = 100,000** (URLhaus + Phishing Army), **L3 = 255,738** (Phishing Army + StevenBlack + OISD Big).
+### 2.3 Concurrency Design and Verification
 
-### 2.3 Isolation of Measurement Layers (Why Not Benchmark Only Behind an API?)
+* **Cuckoo Filter Linearizability:** Every mutation (`insert_unlocked`, `remove_unlocked`, `clear`, `load_from_file`) is bracketed by an RAII `SeqlockWriteGuard` transitioning `version_` odd -> even, with an explicit guard against kicking empty (`0`) slots and atomic stash fields. Lock-free readers verify matching even versions around an acquire fence. Verified under a 4-reader + 1-writer linearizability stress test (`487,238` concurrent reads across `2,919` active eviction kicks -> **`0` false negatives**; raw log: [`results/test_llamashield_raw.txt`](results/test_llamashield_raw.txt)).
+* **Count-Min Sketch & Capacity Guard:** Replaced separate load/store increments with a lock-free saturating `compare_exchange_weak` CAS loop (`saturating_inc`) plus an atomic `l1_count_ < l1_capacity_` CAS cap to prevent L1 Bloom saturation.
+* **Automated CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs Windows MSVC 2022 Release (AVX2) and Linux GCC Release + **AddressSanitizer/UBSan + ThreadSanitizer** on every push and PR.
 
-A key methodological decision in this project was **measuring each software boundary separately**:
+### 2.4 Reproducibility Artifacts
 
-1. **Pure Filter Core (Pre-Hashed C++):** Measures only the data structures themselves (`query_hash_fast`), removing string parsing and network noise.
-2. **In-Process Engine (Full Real URL + Normalization + Hashing in C++):** Measures realistic embedded usage where raw URLs (e.g., `https://EXAMPLE.COM/login`) are canonicalized, hashed once with `XXH3_128bits`, and routed through L0 -> L1 -> L2 -> L3.
-3. **Python Binding (`pybind11`):** Measures FFI overhead for single-URL calls vs. batched calls (64 and 1,000 URLs).
-4. **Local Web API (FastAPI ASGI):** Measures total end-to-end HTTP request latency on the same real URLs so reviewers can see exactly how much time is spent in the filter vs. the web stack.
-
-### 2.4 Hardware and Software Environment
-
-* **CPU:** 12th Gen Intel Core i5-12500H (12 physical cores: 4 P-cores + 8 E-cores, 16 logical threads; 9 MB L2, 18 MB L3; **AVX2**, no AVX-512)
-* **Compiler & Build:** MSVC 2022 (`19.38`), C++20, Release (`/O2 /Oi /Ot /arch:AVX2`)
-* **Python Stack:** Python 3.12.10, `pybind11` 3.0.2, FastAPI 0.104.1
-* **Correctness Verification:** All unit, persistence (`mmap`), deletion, AVX2-vs-scalar equivalence, and multi-threaded stress tests pass (`ctest`: 100% pass).
+All raw outputs and provenance records are committed in [`results/`](results/):
+* [`results/system_environment.txt`](results/system_environment.txt) — Exact CPU (`i5-12500H`, 4P-HT + 8E), OS, MSVC `19.38` flags, CMake, and Python versions.
+* [`results/dataset_manifest_sha256.txt`](results/dataset_manifest_sha256.txt) — SHA-256 checksums, entry counts, and byte sizes for all five prepared real-world dataset splits.
+* [`results/test_llamashield_raw.txt`](results/test_llamashield_raw.txt) — Full unit, `mmap`, delete, and Cuckoo linearizability stress output.
+* [`results/bench_real_datasets_raw.txt`](results/bench_real_datasets_raw.txt) — Raw 5-run `mean ± std` single-filter, ablation, and P/E-core output.
+* [`results/bench_real_e2e_raw.txt`](results/bench_real_e2e_raw.txt) — Raw Python `pybind11` and FastAPI ASGI end-to-end latency breakdown.
 
 ---
 
-## 3. Experimental Results on Real Datasets
+## 3. Experimental Results (5 Independent Runs, `mean ± std`)
 
-### 3.1 Single-Filter Head-to-Head Comparison
+### 3.1 Single-Filter Comparison (`375,738` Real Threats vs. `989,125` Unseen Benign Domains)
 
-Every filter was built on the exact same **`375,738` real threat entries** and queried against all **`989,125` unseen real Tranco benign domains** (single thread, pre-hashed lookup):
+*Pinned to P-Core 0, shuffled random lookup order, real OS Process RSS delta measured via `GetProcessMemoryInfo`.*
 
-| Filter | Build / Load (ms) | Memory (MB) | Bits / Key | Recall (375,738 threats) | Empirical FPR on 989,125 Real Benign Sites | Pos Lookup (ns) | Neg Lookup (ns) |
+| Filter | Build / Load (ms) | Struct (MB) | Real RSS Delta (MB) | Recall | Empirical FPR (989,125 Benign) | Pos Lookup (ns) | Neg Lookup (ns) |
 | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
-| **BlockedBloom (AVX2 256-bit)** | 12.8 | 0.50 | 11.2 | 100.00% | 0.7636% (7,553) | **2.79** | **1.27** |
-| BlockedBloom (Scalar ref) | 12.8 | 0.50 | 11.2 | 100.00% | 0.7636% (7,553) | 6.60 | 12.38 |
-| **CuckooFilter (16-bit SWAR)** | 9.9 | 1.00 | 22.3 | 100.00% | **0.0090% (89)** | 6.44 | 4.40 |
-| **BinaryFuse8 (RAM)** | 36.1 | **0.41** | **9.2** | 100.00% | 0.3906% (3,864) | 4.39 | 3.36 |
-| **BinaryFuse8 (mmapped)** | 17.4 | **0.41** | **9.2** | 100.00% | 0.3906% (3,864) | 4.33 | 3.29 |
-| `std::unordered_set<uint64_t>` | 35.5 | 15.47 | 345.3 | 100.00% | 0.0000% (0) | 29.58 | 29.68 |
-| `std::unordered_set<std::string>` | 75.1 | 28.08 | 626.8 | 100.00% | 0.0000% (0) | 89.46 | 93.27 |
+| **BlockedBloom (AVX2 256-bit)** | 15.8 | 0.50 | 0.53 | 100.00% | 0.7636% (7,553) | **2.97 ± 0.43** | **6.83 ± 1.59** |
+| BlockedBloom (Scalar ref) | 15.8 | 0.50 | 0.53 | 100.00% | 0.7636% (7,553) | 14.02 ± 7.33 | 22.18 ± 0.76 |
+| **CuckooFilter (16-bit SWAR)** | 13.3 | 1.00 | 1.01 | 100.00% | **0.0090% (89)** | 10.69 ± 0.82 | 30.65 ± 6.60 |
+| **BinaryFuse8 (RAM)** | 46.3 | **0.41** | 1.20 | 100.00% | 0.3906% (3,864) | 10.34 ± 1.99 | 26.99 ± 2.87 |
+| **BinaryFuse8 (mmapped)** | **9.2** | **0.41** | **0.41** | 100.00% | 0.3906% (3,864) | 14.05 ± 2.61 | 42.29 ± 16.13 |
+| `std::unordered_set<uint64_t>` | 52.3 | 15.47 | 18.38 | 100.00% | 0.0000% (0) | 55.07 ± 5.30 | 50.83 ± 0.71 |
+| `std::unordered_set<std::string>` | 79.6 | 28.08 | 41.98 | 100.00% | 0.0000% (0) | 215.82 ± 3.63 | 119.54 ± 3.45 |
 
-**What this shows clearly:**
-* **Theory matches reality:** BinaryFuse8's measured FPR across nearly 1 million real websites is **0.3906%**, matching its theoretical bound (`1 / 256 = 0.3906%`) to four decimal places.
-* **Memory advantage:** Compared to a standard `std::unordered_set<std::string>` (`28.08 MB`), BinaryFuse8 uses **`0.41 MB` (68x less memory)** and is **over 20x faster**.
-* **Clear division of roles:** AVX2 Blocked Bloom is the fastest (**1.27–2.79 ns**), 16-bit Cuckoo has the lowest error rate among probabilistic filters (**only 89 false positives out of 989,125 benign sites**) plus true deletion, and BinaryFuse8 is the most compact for static storage.
+### 3.2 Full Tier Ablation and Exact vs. Probabilistic L0 Study
 
----
+*Evaluated on all `375,738` threats (wrapped as `https://` URLs), all `989,125` unseen Tranco domains, and a 1M real-URL Zipfian trace (P-Core 0, 5 runs).*
 
-### 3.2 Full 4-Layer Cascade Accuracy and the L0 Allowlist Trade-Off
-
-Next, I populated the complete 4-layer engine (`L0 = 4,000` top Tranco, `L1 = 20,000`, `L2 = 100,000`, `L3 = 255,738`) and wrapped every threat in realistic `https://<domain>/<path>` URLs to verify URL normalization and domain-level matching end-to-end.
-
-Testing on real data immediately revealed an important algorithmic trade-off: **because L0 is a probabilistic allowlist sitting in front of the blocklists, any false positive in L0 causes a threat to be falsely allowed.**
-
-| L0 Target FPR Setting | Total Cascade Memory | Allowlist Accuracy (4,000 top Tranco) | Threat Recall (375,738 real threats) | L0 False Allows (Threats Bypassed) | Genuine Filter Misses | Benign False-Block Rate (989,125 unseen Tranco) |
+| Configuration | Active Mem (KB) | Threat Recall (375,738) | L0 Bypasses | Benign FPR (989,125) | Pre-Hashed (ns) | Full Real URL (ns) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **0.10% (initial)** | 584 KB (0.57 MB) | 100.00% (4,000/4,000) | 99.9114% | 333 | **0** | 0.7575% (7,493) |
-| **0.01% (tuned, +8 KB)** | **592 KB (0.58 MB)** | **100.00% (4,000/4,000)** | **99.9979%** | **8** | **0** | 0.7577% (7,495) |
+| `L3 Only` (BinaryFuse8, all 375K) | 420.0 | 100.0000% | 0 | 0.3906% | 4.80 ± 0.19 | 140.5 ± 5.6 |
+| `L2 + L3` (Cuckoo + BinaryFuse8) | 800.0 | 100.0000% | 0 | 0.3927% | 10.33 ± 0.43 | 147.4 ± 3.0 |
+| `L1 + L2 + L3` (No L0 Allowlist) | 832.0 | 100.0000% | 0 | 0.7516% | 10.97 ± 0.11 | 166.2 ± 26.7 |
+| `L0(Bloom 0.10%) + L1 + L2 + L3` | 840.0 | 99.9114% | 333 | 0.7514% | 13.45 ± 0.35 | 148.5 ± 4.3 |
+| `L0(Bloom 0.01%) + L1 + L2 + L3` | 848.0 | 99.9979% | 8 | 0.7516% | 13.14 ± 0.13 | 153.3 ± 8.3 |
+| **`L0(Exact Hash) + L1 + L2 + L3`** | **896.0** | **100.0000%** | **0** | **0.7516%** | **17.99 ± 1.02** | **148.0 ± 1.1** |
+| `L0(Exact) + L1-L3 + CMS Promo ON` | 896.0 | 100.0000% | 0 | 0.7516% | 18.88 ± 1.67 | 152.4 ± 5.6 |
 
-**Takeaway:** Spending just **8 KB of extra L1-cache memory** on L0 cut threat bypasses by **41x** (from 333 down to 8 out of 375,738 real threats), with **zero genuine misses** in L1/L2/L3. The entire 4-layer engine holding ~380K real domains fits in **0.58 MB** (compared to 28+ MB for a string hash set).
+**Key Ablation Insights:**
+* **Exact L0 eliminates false-allow risk at negligible cost:** Switching L0 from `0.10%` Bloom to a `64 KB` flat open-addressed 64-bit hash table eliminates all `333` threat bypasses (`100.0000%` recall) while keeping full-URL latency flat (`148.0 ± 1.1 ns`).
+* **Cache-capacity crossover (`375K` vs. `10.37M`):** At `375K` entries (`420 KB` < `9 MB` L2 cache), a single static `BinaryFuse8` (`4.80 ns`) has no DRAM misses to hide. The 4-layer hierarchy provides dynamic L2 mutability immediately, and outperforms `L3` on raw latency once the cold archive exceeds L2/L3 cache (`10.37M` entries in `bench_llamashield.exe`: `11.79 MB` total, L0 `2.93 ns` / L1 `3.53 ns` vs. L3 `56.56 ns`).
+* **Capacity-bounded CMS promotion prevents Bloom saturation:** Before adding the atomic `l1_count_ < l1_capacity_` cap, scanning 355K threats saturated the 4,096-wide Count-Min Sketch and overfilled the 20K L1 Bloom filter (`95.1%` benign FPR). With the cap in place, benign FPR stays fixed at `0.7516%` with only `+4.4 ns` overhead.
 
----
+### 3.3 Heterogeneous Core-Type Scaling (Alder Lake P-Cores vs. E-Cores)
 
-### 3.3 Realistic Real-URL Traffic Performance and Multi-Core Scaling
+*Exact L0 mode (`100.0000%` recall), 1M real-URL Zipfian trace, 5 independent runs per configuration:*
 
-To evaluate throughput without HTTP overhead, I generated a **1,000,000-query trace of real internet URLs** (60% Zipf-skewed top Tranco safe sites, 20% unseen benign Tranco sites, 10% L1 threats, 5% L2 threats, 5% L3 threats):
+| Core Configuration (Pinned Affinity) | Threads | Pre-Hashed QPS (M/s) | Full Real-URL QPS (M/s) |
+| :--- | ---: | ---: | ---: |
+| 1 E-Core (pinned) | 1 | 33.49 ± 0.25 | 4.67 ± 0.18 |
+| 1 P-Core (pinned) | 1 | 51.50 ± 1.16 | 6.55 ± 0.16 |
+| 4 P-Cores (physical, no HT) | 4 | 146.84 ± 18.66 | 19.58 ± 0.86 |
+| 4 P-Cores (8 HT logical threads) | 8 | 220.76 ± 2.61 | 26.57 ± 0.22 |
+| **8 E-Cores (physical)** | **8** | **236.99 ± 3.13** | **33.42 ± 0.61** |
+| 12 Physical Cores (`4P + 8E`) | 12 | 298.65 ± 8.74 | 42.56 ± 1.24 |
+| **16 Logical Threads (`4P-HT + 8E`)** | **16** | **356.70 ± 10.05** | **46.19 ± 1.87** |
 
-* **Full Real-URL + Zero-Allocation Normalization Latency (1 thread):**
-  * **p50:** `135.94 ns` | **p95:** `168.75 ns` | **p99:** `209.38 ns` | **p99.9:** `896.88 ns`
-* **Multi-Threaded Scaling (Lock-Free Read Path):**
+On this heterogeneous CPU, **8 physical E-cores outperform 4 Hyper-Threaded P-cores (8 threads) by +25.8% on full-URL throughput** (`33.42` vs. `26.57 M URLs/s`) because independent physical cores avoid SMT pipeline and L1 cache contention.
 
-| Threads | Pre-Hashed Lookup (M QPS) | Speedup | Full Real-URL + Normalization (M QPS) | Speedup |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 77.21 | 1.00x | 6.93 | 1.00x |
-| 2 | 129.46 | 1.68x | 11.62 | 1.68x |
-| 4 | 196.97 | 2.55x | 20.69 | 2.98x |
-| 8 | 351.43 | 4.55x | 33.90 | 4.89x |
-| 12 | 436.52 | 5.65x | 46.60 | 6.72x |
-| **16** | **452.56** | **5.86x** | **59.78** | **8.62x** |
+### 3.4 Total End-to-End Latency Breakdown (Core Engine to HTTP API)
 
-*(Note: I also stress-tested the same 4-layer cascade at **10.37M URLs** via `bench_llamashield.exe`, where total memory remained **11.79 MB**, single-thread pre-hashed L1/L2/L3 hits measured **3.53 ns / 9.98 ns / 56.56 ns**, and 12-thread throughput reached **354.4M pre-hashed QPS** and **38.1M full-URL QPS**.)*
+*Measured on the same real-world datasets (`results/bench_real_e2e_raw.txt`):*
 
----
-
-### 3.4 Total End-to-End Latency Breakdown (Core Filter to Web API)
-
-Finally, I measured the **exact total latency** added as a real URL travels from the C++ engine up through Python (`pybind11`) and into the FastAPI HTTP service:
-
-| Integration Boundary | Measured Latency per URL | Single-Thread Throughput | Share of Total Request Time (vs. 1-URL HTTP) |
+| Integration Boundary | Measured Latency / URL | Single-Thread Throughput | Notes |
 | :--- | ---: | ---: | :--- |
-| **1. C++ Filter Only (pre-hashed, real trace)** | **~13 ns** (77.2 M/s) | 77.21 M URLs/s | 0.0009% |
-| **2. C++ Full Engine (Real URL + Zero-Alloc Norm + XXH3)** | **135.9 ns** (p50) | 6.93 M URLs/s (59.8 M/s @ 16T) | 0.009% |
-| **3. Python `pybind11` Batched (1,000 URLs/call)** | **216.6 ns** | 4.62 M URLs/s | 0.015% |
-| **4. Python `pybind11` Batched (64 URLs/call)** | **236.9 ns** | 4.22 M URLs/s | 0.016% |
-| **5. Python `pybind11` Single Call (`check_url`)** | **434.5 ns** | 2.30 M URLs/s | 0.030% |
-| **6. FastAPI Local HTTP (64 URLs/req, ASGI)** | **26,320 ns** (1.69 ms/req) | 0.038 M URLs/s | 1.8% per URL (amortized) |
-| **7. FastAPI Local HTTP (1 URL/req, ASGI)** | **1,466,300 ns** (1.47 ms/req) | 0.00068 M URLs/s | **100%** (99.99% is HTTP/Python overhead) |
-| **8. L4 Async AI (Cerebras LLM, background miss path)** | **50–200 ms** (async) | Batch-limited | Off hot path (never blocks lookups) |
-
-**What this total latency breakdown proves:**
-Putting a 136-nanosecond C++ filter behind a single-URL Python REST endpoint spends **99.99% of the request time in HTTP/JSON/ASGI overhead** (`1.47 ms`). For real deployment, the engine should either be **embedded directly in-process** (inside a proxy, DNS filter, or edge service) or called in **batches** (`check_urls_batch` cuts per-URL Python cost to `217 ns`).
+| 1. C++ Filter Core (Exact L0, pre-hashed) | **18.0 ns** | 51.50 M/s (P-Core 0) | Lock-free L0 -> L1 -> L2 -> L3 |
+| 2. C++ Full Engine (Real URL + Zero-Alloc Norm + `XXH3_128`) | **148.0 ns** | 6.55 M/s (46.2 M/s @ 16T) | Zero heap allocation for URLs <= 512 B |
+| 3. Python `pybind11` Batched (`64 URLs/call`) | **351.1 ns** | 2.85 M/s | Amortizes GIL release + list marshaling |
+| 4. Python `pybind11` Single Call (`check_url`) | **580.0 ns** | 1.72 M/s | Per-call Python FFI overhead |
+| 5. FastAPI Local HTTP (`64 URLs/req`, ASGI) | **42,116 ns** (2.70 ms/req) | 0.024 M/s | JSON + Pydantic + ASGI routing |
+| 6. FastAPI Local HTTP (`1 URL/req`, ASGI) | **2,482,700 ns** (2.48 ms/req) | 0.00040 M/s | **99.99% HTTP/ASGI overhead** |
+| 7. L4 Async AI (Cerebras LLM, optional) | 50–200 ms (async) | Off hot path | Background miss enrichment only |
 
 ---
 
-## 4. Key Engineering Lessons Learned
+## 4. Future Research Directions
 
-Working through this project from textbook theory to real benchmarks produced four concrete algorithm-engineering lessons:
-
-1. **Memory allocation can dominate the algorithm:** My initial URL normalizer allocated two `std::string` objects on the heap per query, costing `437 ns`—more than 20x slower than the entire 4-layer filter cascade. Switching to a 512-byte stack buffer cut normalization + hashing to `136 ns` and tripled end-to-end throughput.
-2. **Small math details break probabilistic filters silently:** A Cuckoo filter's alternate bucket function must be an exact involution (`alt(alt(i, fp), fp) == i`) with a power-of-2 table size and a seed independent of the bucket index. Breaking either condition causes silent false negatives the moment an eviction kick occurs.
-3. **Probabilistic allowlists need tighter FPR than blocklists:** While a 0.4% FPR on a blocklist causes minor false alarms, even a 0.1% FPR on a front-end allowlist leaks real threats past every downstream layer. Testing on 375K real threats made this trade-off visible immediately.
-4. **Always benchmark at the right abstraction boundary:** Measuring pure C++, normalized C++, `pybind11`, and FastAPI side-by-side keeps performance claims honest and makes the real bottleneck obvious.
-
----
-
-## 5. How to Reproduce These Results
-
-```powershell
-# 1. Build Release binaries with AVX2
-cmake -S llamaShield/cpp-engine -B llamaShield/cpp-engine/build -G "Visual Studio 17 2022" -A x64
-cmake --build llamaShield/cpp-engine/build --config Release --parallel
-
-# 2. Verify all unit and concurrency tests
-ctest --test-dir llamaShield/cpp-engine/build -C Release --output-on-failure
-
-# 3. Prepare clean real-world datasets (Tranco Top 1M + OpenPhish + URLhaus + Phishing Army + StevenBlack + OISD)
-python llamaShield/scripts/prepare_datasets.py
-
-# 4. Run real-dataset C++ benchmark (zero API overhead)
-.\llamaShield\cpp-engine\build\Release\bench_real_datasets.exe llamaShield\data
-
-# 5. Run real-dataset Python (pybind11) & FastAPI end-to-end latency breakdown
-python llamaShield/python/bench_real_e2e.py
-
-# 6. Optional: Run 10.37M synthetic scale-up benchmark
-.\llamaShield\cpp-engine\build\Release\bench_llamashield.exe
-```
+To extend LlamaShield from an algorithm-engineering implementation into a standalone research contribution, the most promising next steps are:
+1. **Hardware Performance Counter Attribution (`perf`):** Measure L1D/L2/LLC and dTLB miss breakdowns per tier on Linux across both homogeneous server CPUs and heterogeneous desktop CPUs.
+2. **Analytical Tier Sizing Model:** Formulate a closed-form optimization model mapping workload skew (Zipf exponent), memory budget, and target false-positive / false-allow bounds to optimal `(L0, L1, L2, L3)` capacities.
+3. **Homogeneous Server Evaluation:** Reproduce the P/E-core and scaling benchmarks on a multi-socket NUMA server to validate true cross-socket memory locality.

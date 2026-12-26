@@ -1,0 +1,76 @@
+name: LlamaShield CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-gcc-and-sanitizers:
+    name: Linux GCC (Release + ASan/UBSan + TSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build & Test (Release)
+        run: |
+          cmake -S cpp-engine -B build-release -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-release --parallel
+          ctest --test-dir build-release --output-on-failure
+
+      - name: Run Python Binding & Integration Tests
+        run: |
+          python test_bindings.py
+          python python/test_integration.py
+
+      - name: Build & Test under ASan + UBSan
+        run: |
+          cmake -S cpp-engine -B build-asan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan --target test_llamashield test_blocked_bloom --parallel
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: Build & Test under ThreadSanitizer (TSan)
+        run: |
+          cmake -S cpp-engine -B build-tsan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-O2 -g -fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build-tsan --target test_llamashield --parallel
+          ./build-tsan/test_llamashield
+
+  windows-msvc-avx2:
+    name: Windows MSVC 2022 (Release + AVX2)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure & Build (Release AVX2)
+        run: |
+          cmake -S cpp-engine -B cpp-engine/build -G "Visual Studio 17 2022" -A x64
+          cmake --build cpp-engine/build --config Release --parallel
+
+      - name: Run C++ Unit & Linearizability Tests
+        run: ctest --test-dir cpp-engine/build -C Release --output-on-failure
+
+      - name: Run Python Binding & Integration Tests
+        run: |
+          python test_bindings.py
+          python python/test_integration.py

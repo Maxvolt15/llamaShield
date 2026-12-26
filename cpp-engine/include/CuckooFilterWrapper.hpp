@@ -35,9 +35,9 @@ private:
     static_assert(std::is_trivially_destructible_v<Bucket>, "Bucket must be trivially destructible");
 
     struct StashEntry {
-        size_t index1 = 0;
-        size_t index2 = 0;
-        uint16_t fp = 0;
+        std::atomic<size_t> index1{0};
+        std::atomic<size_t> index2{0};
+        std::atomic<uint16_t> fp{0};
     };
 
     std::unique_ptr<Bucket, CoherentMemoryManager::ArrayDeleter<Bucket>> buckets_;

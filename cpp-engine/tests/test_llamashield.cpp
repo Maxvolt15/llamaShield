@@ -219,7 +219,64 @@ static void test_multilayer_l0_promotion_delete_concurrency() {
     CHECK(mlf.contains("https://github.com/malicious-drop"), "Blocked immediately after L0 revoke");
     CHECK(!mlf.contains("https://github.com/safe-repo"), "Other paths on host stay allowed");
 
-    // Multi-threaded concurrent reader + writer stress test
+    // Exact L0 allowlist mode check (zero false-allows)
+    mlf.set_allowlist_mode(MultiLayerFilter::AllowlistMode::EXACT_HASH);
+    CHECK(mlf.check_url("https://GOOGLE.COM/search") == "L0_Allowlist", "Exact L0 allows google.com");
+    CHECK(mlf.contains("https://github.com/malicious-drop"), "Exact L0 still honors emergency revoke");
+    CHECK(!mlf.contains("https://github.com/safe-repo"), "Exact L0 allows non-revoked path on host");
+    mlf.set_allowlist_mode(MultiLayerFilter::AllowlistMode::PROBABILISTIC_BLOOM);
+
+    // Linearizability stress test for CuckooFilterWrapper under heavy concurrent kicks + deletes:
+    // Sized for ~12,000 items (16,384 slots) and pushed to ~80% load so thousands of eviction
+    // kicks occur while 4 reader threads continuously verify ZERO false negatives on 2,000 pinned keys.
+    {
+        CuckooFilterWrapper cf_mt;
+        CHECK(cf_mt.initialize(12000, 0.001), "MT Cuckoo init");
+        std::vector<llamashield::URLHash> pinned;
+        pinned.reserve(2000);
+        for (size_t i = 0; i < 2000; ++i) {
+            auto h = llamashield::URLNormalizer::hash_bytes("pinned-key-" + std::to_string(i));
+            CHECK(cf_mt.insert_hash(h), "pinned insert");
+            pinned.push_back(h);
+        }
+
+        std::atomic<bool> stop_cf{false};
+        std::atomic<size_t> false_negatives{0};
+        std::atomic<size_t> total_reads{0};
+        std::vector<std::thread> cf_readers;
+        for (int t = 0; t < 4; ++t) {
+            cf_readers.emplace_back([&, t]() {
+                size_t iter = 0;
+                while (!stop_cf.load(std::memory_order_relaxed)) {
+                    const auto& h = pinned[(iter + t * 131) % pinned.size()];
+                    if (!cf_mt.contains_hash(h)) {
+                        false_negatives.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++iter;
+                }
+                total_reads.fetch_add(iter, std::memory_order_relaxed);
+            });
+        }
+
+        for (size_t i = 0; i < 18000; ++i) {
+            auto h = llamashield::URLNormalizer::hash_bytes("churn-key-" + std::to_string(i));
+            cf_mt.insert_hash(h);
+            if (i >= 10000) {
+                auto old_h = llamashield::URLNormalizer::hash_bytes("churn-key-" + std::to_string(i - 10000));
+                cf_mt.remove_hash(old_h);
+            }
+        }
+        stop_cf.store(true, std::memory_order_relaxed);
+        for (auto& th : cf_readers) th.join();
+
+        std::cout << "  Cuckoo linearizability stress: " << total_reads.load()
+                  << " concurrent reads, kicks=" << cf_mt.get_kick_count()
+                  << ", false_negatives=" << false_negatives.load() << std::endl;
+        CHECK(cf_mt.get_kick_count() > 500, "Stress test must exercise heavy cuckoo eviction kicks");
+        CHECK(false_negatives.load() == 0, "Cuckoo seqlock reader observed a false negative during concurrent kicks!");
+    }
+
+    // Multi-threaded concurrent reader + writer stress test on full MultiLayerFilter
     std::atomic<bool> stop{false};
     std::atomic<size_t> reader_checks{0};
     std::vector<std::thread> readers;

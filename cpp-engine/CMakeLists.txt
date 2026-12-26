@@ -117,6 +117,9 @@ target_link_libraries(bench_llamashield PRIVATE llamaShield_core)
 
 add_executable(bench_real_datasets tests/bench_real_datasets.cpp)
 target_link_libraries(bench_real_datasets PRIVATE llamaShield_core)
+if(WIN32)
+    target_link_libraries(bench_real_datasets PRIVATE psapi)
+endif()
 
 # -------------------------
 # Python extension (pybind11)
